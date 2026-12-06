@@ -1,0 +1,113 @@
+import ready { ready_parse, ready_check }
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true, assert_false }
+
+fn json_of(line) {
+    let r = ready_parse(line)
+    assert_true(r.ok, "parse ok for: " + line)
+    return json.stringify(r.value)
+}
+
+fn assert_bad(line, want_error, msg) {
+    let r = ready_parse(line)
+    assert_false(r.ok, msg + " (must fail)")
+    assert_eq(r.error, want_error, msg + " (error)")
+    return 0
+}
+
+fn main() {
+    let s = suite_new("ready.crush", "tests/test_ready.crush")
+    suite_covers(s, "ready_parse")
+    suite_covers(s, "ready_check")
+
+    suite_test(s, "parse: basic line", || {
+        assert_eq(json_of("READY nixpt/crush-ast#678 abc1234def5678 gates: lint, tests"), "{\"repo\":\"nixpt/crush-ast\",\"pr\":678,\"sha\":\"abc1234def5678\",\"gates\":[\"lint\",\"tests\"],\"caveats\":[]}", "basic JSON")
+    })
+
+    suite_test(s, "parse: with caveats", || {
+        assert_eq(json_of("READY nixpt/pheobe#30 dca8628ba1c22cedab9b650bd518cfe919f8d1e1 gates: unit, clippy, fmt caveats: flaky-net, needs-rebase"), "{\"repo\":\"nixpt/pheobe\",\"pr\":30,\"sha\":\"dca8628ba1c22cedab9b650bd518cfe919f8d1e1\",\"gates\":[\"unit\",\"clippy\",\"fmt\"],\"caveats\":[\"flaky-net\",\"needs-rebase\"]}", "caveats JSON")
+    })
+
+    suite_test(s, "parse: abbreviated sha, single gate", || {
+        assert_eq(json_of("READY pranix/text-crush#9 0d951c4 gates: ci"), "{\"repo\":\"pranix/text-crush\",\"pr\":9,\"sha\":\"0d951c4\",\"gates\":[\"ci\"],\"caveats\":[]}", "abbrev sha JSON")
+    })
+
+    suite_test(s, "parse: flexible whitespace", || {
+        assert_eq(json_of("READY   nixpt/crush-ast#678   abc1234" + str.chr(9) + "gates:  lint ,tests"), "{\"repo\":\"nixpt/crush-ast\",\"pr\":678,\"sha\":\"abc1234\",\"gates\":[\"lint\",\"tests\"],\"caveats\":[]}", "whitespace JSON")
+    })
+
+    suite_test(s, "parse: comma before caveats section", || {
+        assert_eq(json_of("READY nixpt/crush-ast#678 abc1234 gates: lint, caveats: flaky"), "{\"repo\":\"nixpt/crush-ast\",\"pr\":678,\"sha\":\"abc1234\",\"gates\":[\"lint\"],\"caveats\":[\"flaky\"]}", "comma-before-caveats JSON")
+    })
+
+    suite_test(s, "parse: gate literally named caveats", || {
+        assert_eq(json_of("READY nixpt/crush-ast#678 abc1234 gates: caveats, lint"), "{\"repo\":\"nixpt/crush-ast\",\"pr\":678,\"sha\":\"abc1234\",\"gates\":[\"caveats\",\"lint\"],\"caveats\":[]}", "caveats-as-gate JSON")
+    })
+
+    suite_test(s, "check: valid line", || {
+        let r = ready_check("READY nixpt/crush-ast#678 abc1234 gates: lint")
+        assert_true(r.ok, "check ok")
+        assert_eq(r.error, "", "check error empty")
+    })
+
+    suite_test(s, "parse: empty input", || {
+        assert_bad("", "empty input: expected a READY line", "empty")
+        assert_bad("   ", "empty input: expected a READY line", "blank")
+    })
+
+    suite_test(s, "parse: missing READY", || {
+        assert_bad("nixpt/crush-ast#678 abc1234 gates: lint", "line must start with READY (got 'nixpt')", "no READY")
+    })
+
+    suite_test(s, "parse: bad repo", || {
+        assert_bad("READY crush-ast#678 abc1234 gates: lint", "repo must be owner/name (missing '/' after 'crush-ast')", "no owner")
+        assert_bad("READY nixpt/#678 abc1234 gates: lint", "repo must be owner/name (missing name after '/')", "no name")
+        assert_bad("READY #678 abc1234 gates: lint", "repo must be owner/name (missing owner)", "no repo")
+    })
+
+    suite_test(s, "parse: missing hash", || {
+        assert_bad("READY nixpt/crush-ast 678 abc1234 gates: lint", "expected '#' after repo", "no hash")
+    })
+
+    suite_test(s, "parse: bad pr", || {
+        assert_bad("READY nixpt/crush-ast#abc abc1234 gates: lint", "pr must be an integer (got 'abc')", "non-int pr")
+        assert_bad("READY nixpt/crush-ast#0 abc1234 gates: lint", "pr must be a positive integer (got '0')", "zero pr")
+        assert_bad("READY nixpt/crush-ast# abc1234 gates: lint", "pr must be an integer (missing pr after '#')", "space after hash")
+    })
+
+    suite_test(s, "parse: bad sha", || {
+        assert_bad("READY nixpt/crush-ast#678 xyz gates: lint", "sha must be 7-40 hex characters (got 'xyz')", "non-hex sha")
+        assert_bad("READY nixpt/crush-ast#678 abc123 gates: lint", "sha must be 7-40 hex characters (got 6 characters)", "short sha")
+        assert_bad("READY nixpt/crush-ast#678 abc1234abc1234abc1234abc1234abc1234abc1234 gates: lint", "sha must be 7-40 hex characters (got 42 characters)", "long sha")
+    })
+
+    suite_test(s, "parse: missing gates section", || {
+        assert_bad("READY nixpt/crush-ast#678 abc1234", "expected 'gates:' after sha", "no gates section")
+        assert_bad("READY nixpt/crush-ast#678 abc1234 checks: lint", "expected 'gates:' after sha (got 'checks')", "wrong section")
+    })
+
+    suite_test(s, "parse: empty gates", || {
+        assert_bad("READY nixpt/crush-ast#678 abc1234 gates:", "gates list must not be empty", "empty gates")
+        assert_bad("READY nixpt/crush-ast#678 abc1234 gates: lint,", "expected a gates name after ',' (trailing comma)", "trailing comma")
+    })
+
+    suite_test(s, "parse: unknown section", || {
+        assert_bad("READY nixpt/crush-ast#678 abc1234 gates: lint notes: hello", "unknown section 'notes' (expected 'caveats:' or end of line)", "unknown section")
+    })
+
+    suite_test(s, "parse: empty caveats", || {
+        assert_bad("READY nixpt/crush-ast#678 abc1234 gates: lint caveats:", "caveats list must not be empty", "empty caveats")
+    })
+
+    suite_test(s, "parse: trailing junk", || {
+        assert_bad("READY nixpt/crush-ast#678 abc1234 gates: lint extra", "unknown section 'extra' (expected 'caveats:' or end of line)", "trailing word")
+    })
+
+    suite_test(s, "check: invalid line names the fault", || {
+        let r = ready_check("READY nixpt/crush-ast#abc abc1234 gates: lint")
+        assert_false(r.ok, "check fails")
+        assert_eq(r.error, "pr must be an integer (got 'abc')", "check error")
+    })
+
+    suite_run(s, "ready", "")
+    return 0
+}

@@ -1,0 +1,351 @@
+// ready.crush — parse a READY line into JSON.
+//
+// Usage:
+//   ready "READY <repo>#<pr> <sha> gates: ..."   parse one line
+//   ready <file>                                 parse the READY line in a file
+//   echo "READY ..." | ready                      parse a line from stdin
+//   ready --check "READY ..."                    validate, print ok or the fault
+//   ready --help                                 this message
+//
+// Grammar (pinned — see README.md for the assumptions behind it):
+//   READY <owner>/<name>#<pr> <sha> gates: <g1>, <g2> [, ...] [caveats: <c1>, ...]
+//   repo is owner/name; pr is a positive integer; sha is 7-40 hex chars;
+//   gates is a comma-separated list; caveats is an optional trailing
+//   comma-separated list. Default output is compact JSON on one line:
+//   {"repo": "...", "pr": 123, "sha": "...", "gates": [...], "caveats": [...]}
+//   --check prints `ok` and exits 0 on a valid line, or the fault and
+//   exits 1 on an invalid one. Any failure prints `ready: error: ...`
+//   and exits 1 — loud failure, never silent, never a partial answer.
+//
+// Capabilities needed (see `crush-run caps`):
+//   --fs: fs.exists, fs.read (file input only)
+//   io.print and io.read_line are ambient. No network, no other grants.
+// Note: errors print to stdout (0.13.0 has no stderr print); the
+// non-zero exit is what marks a failure.
+
+import lexer
+import text { trim, split }
+
+// --- character classes (passed to the lexer cursor) ------------------------
+
+fn repo_char(ch) {
+    return lexer.is_ident_cont(ch) || ch == "-" || ch == "."
+}
+
+fn gate_char(ch) {
+    return lexer.is_ident_cont(ch) || ch == "-"
+}
+
+fn not_ws(ch) {
+    return ch != " " && ch != "\t" && ch != "\r" && ch != "\n"
+}
+
+// --- small helpers ----------------------------------------------------------
+
+fn perr(msg) {
+    return {"ok": false, "value": {}, "error": msg}
+}
+
+fn all_digits(s) {
+    let chars = str.split(s, "")
+    let i = 0
+    while i < len(chars) {
+        if !lexer.is_digit(chars[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn all_hex(s) {
+    let chars = str.split(s, "")
+    let i = 0
+    while i < len(chars) {
+        if !lexer.is_hex(chars[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn to_int(s) {
+    let chars = str.split(s, "")
+    let acc = 0
+    let i = 0
+    while i < len(chars) {
+        acc = acc * 10 + (conv.ord(chars[i]) - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+// True when the cursor sits at a `caveats:` section marker (the word
+// `caveats` followed by `:`). Used so a comma-separated gates list stops
+// before the section instead of swallowing `caveats` as a gate name.
+fn at_caveats_section(c) {
+    let word = ""
+    let i = 0
+    while i < 7 {
+        word = word + lexer.cursor_peek_at(c, i)
+        i = i + 1
+    }
+    if word != "caveats" {
+        return false
+    }
+    return lexer.cursor_peek_at(c, 7) == ":"
+}
+
+// Parse a comma-separated list of names at the cursor (after `gates:` or
+// `caveats:`). When stop_at_caveats is true the list also stops before a
+// `caveats:` section marker. Returns {ok, items, error} — items is []
+// on failure.
+fn parse_list(c, what, stop_at_caveats) {
+    let items = []
+    while true {
+        lexer.cursor_skip_horiz_ws(c)
+        if stop_at_caveats {
+            if at_caveats_section(c) {
+                break
+            }
+        }
+        let item = lexer.cursor_take_while(c, gate_char)
+        if item == "" {
+            if len(items) == 0 {
+                return {"ok": false, "items": [], "error": what + " list must not be empty"}
+            }
+            return {"ok": false, "items": [], "error": "expected a " + what + " name after ',' (trailing comma)"}
+        }
+        items.push(item)
+        lexer.cursor_skip_horiz_ws(c)
+        if lexer.cursor_peek(c) == "," {
+            lexer.cursor_advance(c)
+        } else {
+            break
+        }
+    }
+    return {"ok": true, "items": items, "error": ""}
+}
+
+// Split text into lines, dropping trailing empty lines (str.split keeps
+// a trailing "" when the text ends with a newline).
+fn split_lines(text) {
+    let parts = split(text, str.chr(10))
+    let n = len(parts)
+    while n > 0 {
+        if parts[n - 1] != "" {
+            break
+        }
+        n = n - 1
+    }
+    let out = []
+    let i = 0
+    while i < n {
+        out.push(parts[i])
+        i = i + 1
+    }
+    return out
+}
+
+// Parse one READY line. Returns {ok, value, error} in the toml lib's
+// shape: value is {"repo", "pr", "sha", "gates", "caveats"} on success
+// and {} on failure; error is "" on success.
+pub fn ready_parse(line) {
+    let src = trim(line)
+    if src == "" {
+        return perr("empty input: expected a READY line")
+    }
+    let c = lexer.cursor_new(src)
+    lexer.cursor_skip_horiz_ws(c)
+    let kw = lexer.cursor_take_while(c, lexer.is_ident_start)
+    if kw != "READY" {
+        return perr("line must start with READY (got '" + kw + "')")
+    }
+    lexer.cursor_skip_horiz_ws(c)
+    let owner = lexer.cursor_take_while(c, repo_char)
+    if owner == "" {
+        return perr("repo must be owner/name (missing owner)")
+    }
+    if !lexer.cursor_eat(c, "/") {
+        return perr("repo must be owner/name (missing '/' after '" + owner + "')")
+    }
+    let name = lexer.cursor_take_while(c, repo_char)
+    if name == "" {
+        return perr("repo must be owner/name (missing name after '/')")
+    }
+    let repo = owner + "/" + name
+    lexer.cursor_skip_horiz_ws(c)
+    if !lexer.cursor_eat(c, "#") {
+        return perr("expected '#' after repo")
+    }
+    let pr_tok = lexer.cursor_take_while(c, not_ws)
+    if pr_tok == "" {
+        return perr("pr must be an integer (missing pr after '#')")
+    }
+    if !all_digits(pr_tok) {
+        return perr("pr must be an integer (got '" + pr_tok + "')")
+    }
+    if len(pr_tok) > 10 {
+        return perr("pr is too large (got '" + pr_tok + "')")
+    }
+    let pr = to_int(pr_tok)
+    if pr == 0 {
+        return perr("pr must be a positive integer (got '0')")
+    }
+    lexer.cursor_skip_horiz_ws(c)
+    let sha = lexer.cursor_take_while(c, not_ws)
+    if sha == "" {
+        return perr("sha must be a hex string (missing sha)")
+    }
+    if !all_hex(sha) {
+        return perr("sha must be 7-40 hex characters (got '" + sha + "')")
+    }
+    if len(sha) < 7 || len(sha) > 40 {
+        return perr("sha must be 7-40 hex characters (got " + conv.to_str(len(sha)) + " characters)")
+    }
+    lexer.cursor_skip_horiz_ws(c)
+    let sec = lexer.cursor_take_while(c, lexer.is_ident_start)
+    if sec != "gates" {
+        if sec == "" {
+            return perr("expected 'gates:' after sha")
+        }
+        return perr("expected 'gates:' after sha (got '" + sec + "')")
+    }
+    if !lexer.cursor_eat(c, ":") {
+        return perr("expected ':' after 'gates'")
+    }
+    let g = parse_list(c, "gates", true)
+    if g.ok == false {
+        return {"ok": false, "value": {}, "error": g.error}
+    }
+    let gates = g.items
+    lexer.cursor_skip_horiz_ws(c)
+    let caveats = []
+    if !lexer.cursor_eof(c) {
+        let sec2 = lexer.cursor_take_while(c, lexer.is_ident_start)
+        if sec2 != "caveats" {
+            if sec2 == "" {
+                return perr("unexpected trailing input after gates list")
+            }
+            return perr("unknown section '" + sec2 + "' (expected 'caveats:' or end of line)")
+        }
+        if !lexer.cursor_eat(c, ":") {
+            return perr("expected ':' after 'caveats'")
+        }
+        let cv = parse_list(c, "caveats", false)
+        if cv.ok == false {
+            return {"ok": false, "value": {}, "error": cv.error}
+        }
+        caveats = cv.items
+        lexer.cursor_skip_horiz_ws(c)
+    }
+    if !lexer.cursor_eof(c) {
+        let rest = lexer.cursor_take_while(c, |ch| => true)
+        return perr("unexpected trailing input: '" + trim(rest) + "'")
+    }
+    return {"ok": true, "value": {"repo": repo, "pr": pr, "sha": sha, "gates": gates, "caveats": caveats}, "error": ""}
+}
+
+// Validate one READY line. Returns {ok, error} — error is "" on success.
+pub fn ready_check(line) {
+    let r = ready_parse(line)
+    return {"ok": r.ok, "error": r.error}
+}
+
+fn print_usage() {
+    io.print("usage: ready [--check] [READY line | file | -]")
+    io.print("  ready \"READY nixpt/crush-ast#678 abc1234 gates: lint, tests\"")
+    io.print("  ready line.txt            parse the READY line in a file")
+    io.print("  echo \"READY ...\" | ready  parse a line from stdin")
+    io.print("  ready --check \"READY ...\" validate a line (ok, or the fault)")
+    io.print("  ready --help              this message")
+    return
+}
+
+fn read_stdin_line() {
+    let line = io.read_line()
+    if line == null {
+        io.print("ready: error: no input on stdin: pass a READY line, a file, or pipe one on stdin")
+        sys.exit(1)
+    }
+    return line
+}
+
+fn main() {
+    let args = sys.args()
+    if len(args) > 0 {
+        if args[0] == "--help" {
+            print_usage()
+            sys.exit(0)
+        }
+    }
+    let check = false
+    if len(args) > 0 {
+        if args[0] == "--check" {
+            check = true
+            let rest = []
+            let i = 1
+            while i < len(args) {
+                rest.push(args[i])
+                i = i + 1
+            }
+            args = rest
+        }
+    }
+    if len(args) > 0 {
+        if str.starts_with(args[0], "-") {
+            if args[0] != "-" {
+                io.print("ready: error: unknown option: " + args[0])
+                print_usage()
+                sys.exit(1)
+            }
+        }
+    }
+    if len(args) > 1 {
+        io.print("ready: error: too many arguments")
+        print_usage()
+        sys.exit(1)
+    }
+    let line = ""
+    if len(args) == 0 {
+        line = read_stdin_line()
+    } else {
+        if args[0] == "-" {
+            line = read_stdin_line()
+        } else {
+            // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+            // never matches it. Compare against 1 for the positive case.
+            if fs.exists(args[0]) == 1 {
+                let content = fs.read(args[0])
+                let lines = split_lines(content)
+                if len(lines) == 0 {
+                    io.print("ready: error: file is empty: " + args[0])
+                    sys.exit(1)
+                }
+                if len(lines) > 1 {
+                    io.print("ready: error: expected a single READY line, got " + conv.to_str(len(lines)) + " lines in " + args[0])
+                    sys.exit(1)
+                }
+                line = lines[0]
+            } else {
+                line = args[0]
+            }
+        }
+    }
+    let r = ready_parse(line)
+    if check {
+        if r.ok == false {
+            io.print("ready: error: " + r.error)
+            sys.exit(1)
+        }
+        io.print("ok")
+        sys.exit(0)
+    }
+    if r.ok == false {
+        io.print("ready: error: " + r.error)
+        sys.exit(1)
+    }
+    io.print(json.stringify(r.value))
+    return
+}

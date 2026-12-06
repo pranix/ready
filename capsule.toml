@@ -1,0 +1,21 @@
+[capsule]
+name        = "ready"
+version     = "0.1.0"
+description = "Parse a READY line (READY <repo>#<pr> <sha> gates: ... [caveats: ...]) into JSON; --check validates a line."
+entry       = "src/ready.crush"
+language    = "crush"
+category    = "cli"
+
+[capabilities]
+required = ["fs.exists", "fs.read"]
+optional = []
+
+[[dependencies]]
+name = "lexer"
+git  = "https://github.com/nixpt/lexer-crush"
+tag  = "v0.1.0"
+
+[[dependencies]]
+name = "text"
+git  = "https://github.com/pranix/text-crush"
+tag  = "v0.1.0"
