@@ -26,7 +26,7 @@ run_ready_stdin() {
 echo "=== 1. Capability audit on src/ready.crush ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$LEXER_SRC" -L "$TEXT_SRC" "$ROOT/src/ready.crush")"
 echo "$CAPS_OUT"
-echo "$CAPS_OUT" | grep -qF -- "--fs: fs.exists, fs.read" \
+echo "$CAPS_OUT" | grep -qE -- "--fs(-read-only)?: fs\.exists, fs\.read" \
     || fail "caps must list exactly fs.exists, fs.read"
 echo "$CAPS_OUT" | grep -qF -- "--polyglot" \
     && fail "caps must not list polyglot"
